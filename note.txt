@@ -1,0 +1,293 @@
+
+package main
+
+import (
+	"embed"
+	"flag"
+	"fmt"
+	"io/fs"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+
+	"S3_SERVER/api/analytics"
+	"S3_SERVER/api/auth"
+	"S3_SERVER/api/bucket"
+	"S3_SERVER/api/file"
+
+	"log"
+	"time"
+
+	"github.com/gorilla/mux"
+	"github.com/joho/godotenv"
+)
+
+// ==============================
+// 🔹 Embed Frontend Build Files
+// ==============================
+//
+//go:embed ui/dist/*
+var embeddedUI embed.FS
+
+// -------------------------------
+// 🧩 Global Middleware
+// -------------------------------
+func CORSMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, AccessKey, SecretKey, Authorization")
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// -------------------------------
+// 📁 Ensure Storage Directory
+// -------------------------------
+func ensureStorageDir(basePath string) string {
+	absPath, err := os.Getwd()
+	if err != nil {
+		log.Fatalf("❌ Failed to get current directory: %v", err)
+	}
+	if !strings.HasPrefix(basePath, "/") && !strings.Contains(basePath, ":\\") {
+		basePath = fmt.Sprintf("%s/%s", absPath, basePath)
+	}
+	if err := os.MkdirAll(basePath, 0755); err != nil {
+		log.Fatalf("❌ Failed to create storage directory %s: %v", basePath, err)
+	}
+	log.Printf("✅ Storage directory ready at: %s", basePath)
+	return basePath
+}
+
+// -------------------------------
+// 🌐 Get Local LAN IP
+// -------------------------------
+func getLocalIP() string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return "127.0.0.1"
+	}
+	for _, addr := range addrs {
+		if ipnet, ok := addr.(*net.IPNet); ok && !ipnet.IP.IsLoopback() {
+			if ipnet.IP.To4() != nil && !strings.HasPrefix(ipnet.IP.String(), "169.") {
+				return ipnet.IP.String()
+			}
+		}
+	}
+	return "127.0.0.1"
+}
+
+// -------------------------------
+// 🚀 MAIN ENTRY
+// -------------------------------
+func main() {
+	// Default values
+	storagePath := "./storage"
+	consoleAddr := ":9001"
+	_ = godotenv.Load(".env")
+
+	// Handle CLI args (like MinIO)
+	args := os.Args[1:]
+	if len(args) >= 2 && args[0] == "server" {
+		storagePath = args[1]
+		os.Args = append([]string{os.Args[0]}, args[2:]...)
+	}
+
+	flag.StringVar(&storagePath, "storage", storagePath, "Path to storage directory")
+	flag.StringVar(&consoleAddr, "console-address", consoleAddr, "Console listen address")
+	flag.Parse()
+
+	storagePath = ensureStorageDir(storagePath)
+
+	// IAM + Config setup
+	auth.LoadConfig()
+	if err := auth.EnsureIAMDirs(); err != nil {
+		panic(err)
+	}
+	if err := auth.InitializeDefaultAdmin(); err != nil {
+		panic(err)
+	}
+	if err := auth.InitializeDefaultStorageLimit(); err != nil {
+		panic(err)
+	}
+	// ================================
+	// 📜 Load and display recent logs
+	// ================================
+	logs, err := auth.ListLogsInReverse()
+	if err != nil {
+		fmt.Println("Error loading logs:", err)
+	} else if len(logs) == 0 {
+		fmt.Println("🆕 First-time startup detected — creating initial log entry...")
+		startupLog := auth.LogEvent{
+			Time:    time.Now(),
+			Action:  "server-start",
+			Bucket:  "-",
+			Object:  "-",
+			Status:  "success",
+			Message: "Mini-Minio server initialized for the first time",
+		}
+		if err := auth.SaveLog(startupLog); err != nil {
+			fmt.Println("❌ Failed to create startup log:", err)
+		} else {
+			fmt.Println("✅ Startup log created successfully")
+		}
+	} else {
+		fmt.Println("🗂️ Recent Logs:")
+		for _, logEntry := range logs {
+			fmt.Printf("- %s | %s | %s\n", logEntry.Time.Format("2006-01-02 15:04:05"), logEntry.Action, logEntry.Status)
+		}
+	}
+	// Router setup
+	r := mux.NewRouter()
+	r.Use(CORSMiddleware)
+
+	api := r.PathPrefix("/api").Subrouter()
+	protected := r.PathPrefix("/api").Subrouter()
+	protected.Use(auth.AuthMiddleware)
+
+	// API routes
+	protected.Use(auth.AuthMiddleware)
+
+	protected.HandleFunc("/auth/users/me", auth.GetAllUsersHandler).Methods("GET")
+
+	api.Handle("/bucket", (http.HandlerFunc(bucket.CreateBucketHandler))).Methods("POST")
+	api.Handle("/bucket/delete", (http.HandlerFunc(bucket.DeleteBucketHandler))).Methods("POST")
+	protected.Handle("/upload", (http.HandlerFunc(file.UploadHandler))).Methods("POST")
+	protected.Handle("/uploadmultiple", (http.HandlerFunc(file.UploadMultipleHandler))).Methods("POST")
+	api.Handle("/backupbucket", (http.HandlerFunc(file.BackupHandler))).Methods("GET")
+	api.Handle("/restorebucket", (http.HandlerFunc(file.RestoreHandler))).Methods("POST")
+
+	api.Handle("/listObjectHandler", (http.HandlerFunc(file.ListDocumentsHandler))).Methods("GET")
+	api.Handle("/DeleteObjectHandler", (http.HandlerFunc(file.DeleteObjectHandler))).Methods("DELETE")
+	api.HandleFunc("/persview/{bucket}/{object}", file.ApiDownloadHandler).Methods("GET")
+	api.HandleFunc("/view/{bucket}/{object}", file.ViewHandler).Methods("GET")
+
+	api.HandleFunc("/user/create", auth.CreateUserHandler).Methods("POST")
+	protected.HandleFunc("/auth/request-update", auth.RequestUserUpdateHandler).Methods("POST")
+	protected.HandleFunc("/auth/verify-update", auth.VerifyUserUpdateHandler).Methods("POST")
+	protected.HandleFunc("/auth/delect-user", auth.DeleteUserHandler).Methods("DELETE")
+
+	api.HandleFunc("/log", auth.HandleListLogs).Methods("GET")
+	api.HandleFunc("/log/download-stats", auth.HandleDownloadStats).Methods("GET")
+	api.HandleFunc("/log/last-two", auth.HandleLastTwoEventLogs).Methods("GET")
+	api.HandleFunc("/policy/create", auth.CreatePolicyHandler).Methods("POST")
+	api.HandleFunc("/policy/list", auth.ListPoliciesHandler).Methods("GET")
+	api.HandleFunc("/login", auth.LoginHandler).Methods("POST")
+	api.HandleFunc("/auth/verify-password", auth.VerifyPasswordHandler).Methods("POST")
+
+	// Bucket routes (protected)
+	api.HandleFunc("/auth/forgot-password", auth.ForgotPasswordHandler).Methods("POST")
+	api.HandleFunc("/auth/reset-password", auth.ResetPasswordHandler).Methods("POST")
+	protected.HandleFunc("/bucket/create", bucket.CreateBucketHandler).Methods("POST")
+	api.HandleFunc("/bucket/list", bucket.ListBucketsHandler).Methods("GET")
+
+	api.HandleFunc("/auth/add-key", auth.AddAccessKeyHandler).Methods("POST")
+	protected.HandleFunc("/auth/list-keys", auth.ListKeysHandler).Methods("GET")
+	protected.HandleFunc("/auth/delete-key", auth.DeleteKeyHandler).Methods("DELETE")
+
+	// =======================
+	// Analytics API
+	// =======================
+	api.HandleFunc("/analytics/bucket", analytics.BucketAnalyticsHandler).Methods("GET")
+	api.HandleFunc("/analytics/server", analytics.ServerAnalyticsHandler).Methods("GET")
+
+	api.HandleFunc("/generate-license", auth.GenerateStorageLicense).Methods("GET")
+	api.HandleFunc("/activate-license", auth.ActivateStorageLicense).Methods("POST")
+	api.HandleFunc("/list-license", auth.ListLicensesHandler).Methods("GET")
+	api.HandleFunc("/log", auth.HandleListLogs).Methods("GET")
+
+	// UI Serving (React SPA)
+	uiFS, _ := fs.Sub(embeddedUI, "ui/dist")
+	fileServer := http.FileServer(http.FS(uiFS))
+	r.PathPrefix("/").HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/")
+		if _, err := fs.Stat(uiFS, path); err == nil {
+			fileServer.ServeHTTP(w, r)
+			return
+		}
+		content, _ := fs.ReadFile(uiFS, "index.html")
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Write(content)
+	})
+
+	// Detect LAN and localhost IPs
+	lanIP := getLocalIP()
+	localIP := ""
+
+	rootUser := os.Getenv("ROOT_USER")
+	if rootUser == "" {
+		rootUser = "minioadmin"
+	}
+	rootPass := os.Getenv("ROOT_PASS")
+	if rootPass == "" {
+		rootPass = "minioadmin"
+	}
+
+	// Beautified MinIO-style startup banner
+	fmt.Println()
+	fmt.Println("MinIO Object Storage Server")
+	fmt.Println("Copyright: 2015-2025 MinIO, Inc.")
+	fmt.Println("License: GNU AGPLv3 - https://www.gnu.org/licenses/agpl-3.0.html")
+	fmt.Println("Version: RELEASE.2025-09-07T16-13-09Z (go1.24.6 windows/amd64)")
+	fmt.Println()
+
+	fmt.Printf("API: http://%s%s  http://%s%s\n", lanIP, ":9000", localIP, ":9000")
+	fmt.Printf("   RootUser: %s\n", rootUser)
+	fmt.Printf("   RootPass: %s\n", rootPass)
+	fmt.Println()
+	fmt.Printf("WebUI: http://%s%s  http://%s%s\n", lanIP, consoleAddr, localIP, consoleAddr)
+	fmt.Printf("   RootUser: %s\n", rootUser)
+	fmt.Printf("   RootPass: %s\n", rootPass)
+	fmt.Println()
+	fmt.Println("CLI: https://docs.min.io/community/minio-object-store/reference/minio-mc.html#quickstart")
+	fmt.Printf("   $ mc alias set 'myminio' 'http://%s:9000' '%s' '%s'\n", lanIP, rootUser, rootPass)
+	fmt.Println()
+	fmt.Println("Docs: https://docs.min.io")
+	fmt.Println("INFO: Exiting on signal: INTERRUPT")
+	fmt.Println("====================================================")
+
+	// Detect LAN IP
+
+	// Allow serve on all interfaces (0.0.0.0)
+	listenAddr := "0.0.0.0" + consoleAddr
+	fmt.Printf("INFO: Console listening on %s (LAN + localhost)\n", listenAddr)
+
+	// Restriction like MinIO
+	protectedRouter := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		host, _, _ := net.SplitHostPort(req.RemoteAddr)
+
+		// ✅ Allow localhost
+		if host == "127.0.0.1" || host == "::1" {
+			r.ServeHTTP(w, req)
+			return
+		}
+
+		// ✅ Allow same-machine LAN IP
+		if host == lanIP {
+			r.ServeHTTP(w, req)
+			return
+		}
+
+		// ❌ Block all other devices
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprintf(w, `<Error>
+		<Code>AccessDenied</Code>
+		<Message>Access Denied.</Message>
+		<BucketName>browser</BucketName>
+		<Resource>%s</Resource>
+		</Error>`, req.URL.Path)
+	})
+
+	// Start server
+	if err := http.ListenAndServe(listenAddr, protectedRouter); err != nil {
+		fmt.Println("❌ Server Error:", err)
+	}
+}

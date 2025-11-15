@@ -1,0 +1,27 @@
+project_name: mini-minio
+
+builds:
+  - id: mini-minio-linux-amd64
+    main: ./main.go
+    goos:
+      - linux
+    goarch:
+      - amd64
+    env:
+      - CGO_ENABLED=0
+    ldflags: "-s -w"
+    binary: mini-minio
+
+archive:
+  format: binary
+  replacements:
+    darwin: macos
+
+changelog:
+  use: git
+
+release:
+  github:
+    name_template: "{{ .Tag }}"
+    files:
+      - mini-minio_linux_amd64

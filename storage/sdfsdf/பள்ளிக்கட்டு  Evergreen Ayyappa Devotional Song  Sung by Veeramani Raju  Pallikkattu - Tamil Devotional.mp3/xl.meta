@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "format": "xl",
+  "stat": {
+    "size": 17630595,
+    "modTime": "2025-11-15T01:57:26Z",
+    "etag": "e17733f17f798ef0a98c0f2cb6773220666b6fe85998d14ff59f5847ad9d81be",
+    "filename": "பள்ளிக்கட்டு  Evergreen Ayyappa Devotional Song  Sung by Veeramani Raju  Pallikkattu - Tamil Devotional.mp3",
+    "mimeType": ""
+  },
+  "erasure": {
+    "algorithm": "none",
+    "parts": [
+      {
+        "number": 1,
+        "size": 17630595,
+        "etag": "e17733f17f798ef0a98c0f2cb6773220666b6fe85998d14ff59f5847ad9d81be"
+      }
+    ]
+  }
+}
